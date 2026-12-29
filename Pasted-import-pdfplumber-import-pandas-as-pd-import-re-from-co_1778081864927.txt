@@ -1,0 +1,166 @@
+import pdfplumber
+import pandas as pd
+import re
+from collections import defaultdict
+from tqdm import tqdm
+
+# -------------------------------
+# CONFIG
+# -------------------------------
+PDF_PATH = "timetable.pdf"
+OUTPUT_FILE = "clean_timetable.xlsx"
+
+DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+# -------------------------------
+# HELPERS
+# -------------------------------
+
+def clean_text(text):
+    if not text:
+        return ""
+    return " ".join(text.replace("\n", " ").split())
+
+def extract_unit_info(text):
+    """
+    Extract Unit Code and Title
+    Example: BCU8112 - Communication and Computer Skills
+    """
+    match = re.search(r'([A-Z]{2,}\d{3,})\s*-\s*(.+)', text)
+    if match:
+        return match.group(1).strip(), match.group(2).strip()
+    return "", text.strip()
+
+def parse_cell(cell_text):
+    """
+    Expected:
+    Line 1 → Lecturer
+    Middle → Unit
+    Last → Venue
+    """
+    if not cell_text or len(cell_text.strip()) < 3:
+        return None
+
+    lines = [l.strip() for l in cell_text.split("\n") if l.strip()]
+
+    if len(lines) < 2:
+        return None
+
+    lecturer = lines[0]
+    venue = lines[-1]
+
+    unit_line = " ".join(lines[1:-1]) if len(lines) > 2 else lines[1]
+    unit_code, unit_title = extract_unit_info(unit_line)
+
+    return {
+        "Unit Code": unit_code,
+        "Unit Title": unit_title,
+        "Venue": venue,
+        "Lecturer Name": lecturer
+    }
+
+def is_time_slot(text):
+    """
+    Detect time slot like 8:30–11:30 or 08:30-11:30
+    """
+    return bool(re.search(r'\d{1,2}[:.]\d{2}\s*[-–]\s*\d{1,2}[:.]\d{2}', text))
+
+
+# -------------------------------
+# MAIN EXTRACTION
+# -------------------------------
+
+all_entries = []
+
+with pdfplumber.open(PDF_PATH) as pdf:
+    for page in tqdm(pdf.pages, desc="Processing pages"):
+
+        tables = page.extract_tables()
+
+        if not tables:
+            continue
+
+        for table in tables:
+
+            # First row = header (days)
+            headers = table[0]
+
+            # Map column index to day
+            day_map = {}
+            for i, h in enumerate(headers):
+                if h:
+                    h_clean = clean_text(h)
+                    for d in DAYS:
+                        if d.lower() in h_clean.lower():
+                            day_map[i] = d
+
+            # Process rows
+            for row in table[1:]:
+
+                time_slot = None
+
+                for i, cell in enumerate(row):
+                    cell_text = cell or ""
+
+                    if is_time_slot(cell_text):
+                        time_slot = clean_text(cell_text)
+                        continue
+
+                    if i in day_map and time_slot:
+                        parsed = parse_cell(cell_text)
+
+                        if parsed:
+                            parsed["Day"] = day_map[i]
+                            parsed["Time Slot"] = time_slot
+                            all_entries.append(parsed)
+
+# -------------------------------
+# DATAFRAME
+# -------------------------------
+
+df = pd.DataFrame(all_entries)
+
+# Clean text fields
+for col in df.columns:
+    df[col] = df[col].astype(str).apply(clean_text)
+
+# -------------------------------
+# DEDUPLICATION
+# -------------------------------
+
+before = len(df)
+
+df = df.drop_duplicates(subset=[
+    "Unit Code",
+    "Unit Title",
+    "Venue",
+    "Lecturer Name",
+    "Day",
+    "Time Slot"
+])
+
+after = len(df)
+
+print(f"Removed duplicates: {before - after}")
+
+# -------------------------------
+# GROUPING (Day + Time Slot)
+# -------------------------------
+
+df["SortKey"] = df["Day"] + " " + df["Time Slot"]
+
+df = df.sort_values(by=["Day", "Time Slot"])
+
+df = df.drop(columns=["SortKey"])
+
+# -------------------------------
+# EXPORT
+# -------------------------------
+
+df = df[
+    ["Unit Code", "Unit Title", "Venue", "Lecturer Name", "Day", "Time Slot"]
+]
+
+df.to_excel(OUTPUT_FILE, index=False)
+
+print("✅ Excel exported successfully:", OUTPUT_FILE)
